@@ -1,0 +1,40 @@
+[project]
+name = "Inkling-2-nano"
+version = "0.1.0"
+description = "A small Inkling 2 Mini (looped MoE with block attention residuals)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "numpy",
+    "tokenizers",
+    "datasets",
+    "pyyaml",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "transformers==5.24.1",
+]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = [
+    "config",
+    "ops",
+    "conv",
+    "attention",
+    "moe",
+    "attnres",
+    "loop",
+    "layers",
+    "model",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
