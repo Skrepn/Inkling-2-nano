@@ -33,6 +33,7 @@ py-modules = [
     "loop",
     "layers",
     "model",
+    "dense",
 ]
 
 [tool.pytest.ini_options]

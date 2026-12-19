@@ -116,3 +116,15 @@ def tiny() -> InklingConfig:
         loop_layer_index_end=6,
         loop_gate_rank=8,
     )
+
+
+def scaled(hidden_size: int) -> InklingConfig:
+    """Returns the mini config at another width; scaled(384) is mini."""
+    assert hidden_size % 64 == 0
+    n_heads = hidden_size // 64
+    return InklingConfig(
+        hidden_size=hidden_size,
+        num_attention_heads=n_heads,
+        num_key_value_heads=max(1, n_heads // 3),
+        moe_intermediate_size=hidden_size // 2,
+    )
