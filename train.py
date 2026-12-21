@@ -35,6 +35,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--name", required=True, help="folder inside runs/")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="compile the model with torch.compile"
+    )
     # Model.
     parser.add_argument(
         "--model",
@@ -196,6 +201,8 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
     model = build_model(args, meta["vocab_size"]).to(device)
+    if args.compile:
+        model.compile()
     n_params = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(
         param_groups(model, args.weight_decay),
@@ -219,6 +226,9 @@ def main() -> None:
     print(f"{args.model}: {n_params / 1e6:.1f}M params, {max_steps} steps, {device}")
 
     for step in range(start_step + 1, max_steps + 1):
+        is_log = step % args.log_every == 0
+        if is_log and device.type == "cuda":
+            torch.cuda.synchronize()
         start_time = time.time()
         lr = args.lr * lr_factor(step - 1, max_steps, args.warmup_steps)
         for group in optimizer.param_groups:
@@ -242,7 +252,7 @@ def main() -> None:
             
             loss = loss / args.grad_accum
             scaler.scale(loss).backward()
-            train_loss += loss.item()
+            train_loss += loss.detach()
 
         # Unscale gradients before clipping.
         scaler.unscale_(optimizer)
@@ -258,10 +268,10 @@ def main() -> None:
         # Balance MoE experts load with router biases, without gradients.
         update_router_bias(model, args.router_gamma)
 
-        if step % args.log_every == 0:
+        if is_log:
             values = {
                 "step": step,
-                "loss": train_loss,
+                "loss": train_loss.item(),
                 "lr": lr,
                 "grad_norm": grad_norm.item(),
                 "tok/s": round(
