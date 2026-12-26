@@ -41,9 +41,10 @@ class TopKRouter(nn.Module):
             torch.randn(n_experts, config.hidden_size) * 0.02
         )
         self.register_buffer("bias", torch.zeros(n_experts))
+        # Track expert loads separately per loop pass.
         self.register_buffer(
-            "load", 
-            torch.zeros(n_experts, dtype=torch.long), 
+            "load",
+            torch.zeros(config.loop_num_passes, n_experts, dtype=torch.long),
             persistent=False,
         )
 
@@ -72,9 +73,8 @@ class TopKRouter(nn.Module):
             / (picked.sum(dim=-1, keepdim=True) + 1e-20) 
             * cfg.route_scale
         )
-        if self.training:
-            # Accumulate how many tokens each expert received so far.
-            self.load += count_tokens(experts, cfg.n_routed_experts)
+        # Tokens of every expert in this call, InklingModel adds them up.
+        self.counts = count_tokens(experts, cfg.n_routed_experts)
 
         return weight, experts
 

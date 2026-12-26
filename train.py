@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="compile the model with torch.compile"
     )
+    parser.add_argument(
+        "--recompute",
+        action="store_true",
+        help="recompute activations in backward pass"
+    )
     # Model.
     parser.add_argument(
         "--model",
@@ -114,7 +119,8 @@ def update_router_bias(model: nn.Module, gamma: float) -> None:
     """Updates the router bias to balance expert loads."""
     for module in model.modules():
         if isinstance(module, TopKRouter):
-            load = module.load.float()
+            # All loop passes share one bias per expert.
+            load = module.load.sum(dim=0).float()
             # Decrease the bias of overloaded experts and increase
             # the bias of underloaded experts.
             module.bias += gamma * torch.sign(load.mean() - load)
@@ -203,6 +209,12 @@ def main() -> None:
     model = build_model(args, meta["vocab_size"]).to(device)
     if args.compile:
         model.compile()
+    if args.recompute:
+        assert args.model != "dense", "--recompute is only for Inkling"
+        model.recompute = True
+    # MoE routers, none in the dense model.
+    routers = [m for m in model.modules() if isinstance(m, TopKRouter)]
+    moe_load = 0  # Expert tokens since the last moe.jsonl record.
     n_params = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(
         param_groups(model, args.weight_decay),
@@ -226,7 +238,7 @@ def main() -> None:
     print(f"{args.model}: {n_params / 1e6:.1f}M params, {max_steps} steps, {device}")
 
     for step in range(start_step + 1, max_steps + 1):
-        is_log = step % args.log_every == 0
+        is_log = step % args.log_every == 0 or step == max_steps
         if is_log and device.type == "cuda":
             torch.cuda.synchronize()
         start_time = time.time()
@@ -265,6 +277,9 @@ def main() -> None:
         # Change the scale factor for next training step.
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
+        # Add up expert loads, the bias update resets them.
+        if routers:
+            moe_load += torch.stack([r.load for r in routers])
         # Balance MoE experts load with router biases, without gradients.
         update_router_bias(model, args.router_gamma)
 
@@ -287,7 +302,8 @@ def main() -> None:
             log(run_dir / "log.jsonl", values)
 
         is_last = step == max_steps
-        if step % args.eval_every == 0 or is_last:
+        is_eval = step % args.eval_every == 0 or is_last
+        if is_eval:
             # The final evaluation uses more tokens for a precise result.
             n_tokens = args.final_eval_tokens if is_last else args.eval_tokens
             val_loss = evaluate(
@@ -324,6 +340,24 @@ def main() -> None:
                     "val_loss": val_loss,
                     "val_bpb": val_bpb,
                 })
+
+        if routers and (is_log or is_eval):
+            # Raw numbers only: the plot script computes the statistics.
+            record = {
+                "step": step,
+                # (n_layers, n_passes, n_experts)
+                "load": moe_load.tolist(),
+                "bias": [r.bias.tolist() for r in routers],
+            }
+            if is_eval:
+                # The load on the validation tokens is still in the routers.
+                # Reset it, so that it does not move the router bias.
+                record["val_load"] = [r.load.tolist() for r in routers]
+                for router in routers:
+                    router.load.zero_()
+            with open(run_dir / "moe.jsonl", "a") as f:
+                f.write(json.dumps(record) + "\n")
+            moe_load = 0
 
 
 if __name__ == "__main__":

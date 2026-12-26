@@ -3,6 +3,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from attnres import BlockAttentionResidual
 from config import InklingConfig
@@ -30,6 +31,9 @@ class InklingModel(nn.Module):
         self.norm = RMSNorm(hidden, eps)
         self.lm_head = nn.Linear(hidden, config.vocab_size, bias=False)
         self.apply(self._init_weights)
+        # True: the backward pass recompute the activations of every layer.
+        # instead of storing them. Less memory, but slower.
+        self.recompute = False
 
     def _init_weights(self, module: nn.Module) -> None:
         """Initialize module weight.
@@ -75,16 +79,16 @@ class InklingModel(nn.Module):
         sources = []
         # Run all layers before the loop only once.
         for layer in self.layers[:start]:
-            h, sources = layer(h, sources)
+            h, sources = self._run_layer(layer, h, sources)
 
         # Save the output of the prelude.
         h_pre, sources_pre = h, sources
 
         # Run the loop layers for the first time.
         for layer in self.layers[start:end]:
-            h, sources = layer(h, sources)
+            h, sources = self._run_layer(layer, h, sources)
 
-        for _ in range(num_passes - 1):
+        for pass_idx in range(1, num_passes):
             # Get completed blocks from the previous loop pass.
             blocks = sources[len(sources_pre) + 1 :]
             # Save the final state from the previous pass.
@@ -95,10 +99,12 @@ class InklingModel(nn.Module):
             for j, layer in enumerate(self.layers[start:end]):
                 # Build Q, K, V, MLP messages for this loop layer.
                 messages = self.message_input(blocks, partial, j)
-                h, sources = layer(h, sources, messages)
+                h, sources = self._run_layer(
+                    layer, h, sources, messages, pass_idx
+                )
         
         for layer in self.layers[end:]:
-            h, sources = layer(h, sources)
+            h, sources = self._run_layer(layer, h, sources)
 
         x = self.norm(self.final_input(sources, h)[0])
         logits = softcap(
@@ -111,3 +117,26 @@ class InklingModel(nn.Module):
                 logits.flatten(0, 1), targets.flatten()
             )
         return logits, loss
+
+
+    def _run_layer(
+        self,
+        layer: DecoderLayer,
+        h: torch.Tensor,
+        sources: list[torch.Tensor],
+        messages: tuple[torch.Tensor, ...] | None = None,
+        pass_idx: int = 0,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Runs one layer and counts its expert load of this loop pass."""
+        if self.recompute:
+            # Stores only the inputs, the backward pass reruns the layer.
+            h, sources = checkpoint(
+                layer, h, sources, messages,
+                use_reentrant=False, preserve_rng_state=False,
+            )
+        else:
+            h, sources = layer(h, sources, messages)
+        # Counted outside the layer: a rerun does not count twice.
+        router = layer.mlp.router
+        router.load[pass_idx] += router.counts
+        return h, sources
